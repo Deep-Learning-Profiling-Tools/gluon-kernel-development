@@ -1,0 +1,4 @@
+interface:
+  display_name: "Gluon Kernel Development"
+  short_description: "Write and optimize Gluon GPU kernels"
+  default_prompt: "Use $gluon-kernel-development to write or improve this Gluon kernel and validate correctness and performance."
