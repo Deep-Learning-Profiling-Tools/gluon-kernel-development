@@ -9,6 +9,7 @@ Treat every tile size, stage count, warp count, register budget, and scheduler t
 | Tuning question | Section | Strongest examples |
 | --- | --- | --- |
 | What should be measured? | [Measure the bottleneck](#measure-the-bottleneck) | attention, convolution, matmul, MoE |
+| How should a multi-kernel workload be prioritized? | [Workload-directed optimization](#workload-directed-optimization) | measured attention-backward case study |
 | How should tiles be ordered and assigned? | [Tile scheduling and persistence](#tile-scheduling-and-persistence) | attention, convolution, multi-CTA matmul, MoE |
 | Which tile and resource knobs matter? | [Tiles, instructions, and resources](#tiles-instructions-and-resources) | convolution, multi-CTA matmul, block-scaled matmul |
 | How should data reach the compute pipe? | [Data movement and locality](#data-movement-and-locality) | convolution, block-scaled matmul, MoE |
@@ -46,6 +47,42 @@ The MoE example prints both achieved TFLOP/s and TB/s against explicit peaks. Ke
 - Validate the selected kernel before profiling. Profiler counters explain a timing result; they do not establish improvement.
 
 Use Proton first for latency plus effective GB/s or TFLOP/s. Inspect NCU stall reasons only after a faster, correct candidate exists.
+
+## Workload-directed optimization
+
+### Rank the complete dispatch before tuning a component
+
+For a workload suite or shape-dispatched API, profile the exact entry point and aggregate total time along two axes: workload shape and kernel/component. Optimize the intersection of the dominant workload and dominant component first. Keep per-shape results because an unweighted mean can hide a regression on a frequent or latency-critical shape.
+
+Recompute the ranking after every retained change. Once one component improves, another kernel, host launch overhead, or an auxiliary stream can become the limit. Use separate policies only when measured shape classes have different winners; record the dispatch rule as part of the configuration.
+
+### Treat storage residency and fusion as traffic hypotheses
+
+Before retaining data across phases, calculate:
+
+- the global bytes and launches the fusion removes;
+- the register, shared-memory, or tensor-memory footprint it adds;
+- whether the longer live range lowers residency or serializes tiles;
+- whether producer and consumer layouts stay compatible; and
+- whether the original accumulation and rounding order is preserved.
+
+Retaining a reused auxiliary tile can win even when the main accumulator uses another storage space. Partial residency can lose when a long reduction must serialize K tiles, and atomic or workspace variants can replace one read with larger intermediate traffic. Keep a fusion only when the complete API improves, not merely because its inner loop uses a more advanced instruction.
+
+### Treat concurrent streams as an end-to-end schedule
+
+Overlap an independent component on another stream only when dependencies, output ownership, and synchronization are explicit. Validate concurrent-stream correctness and measure steady device time plus isolated synchronized wall time. More kernel overlap is not a win if host enqueue, synchronization, resource contention, or a slower critical stream raises API latency.
+
+### Experience-derived attention-backward example
+
+A GB200 GQA attention-backward optimization illustrates the decision process without providing portable tuning constants:
+
+- Exact Proton profiling showed that four of sixteen workloads contributed 82.9% of total time; score output, row construction, and value-gradient work contributed 57.3%, 25.8%, and 16.9% of summed kernel time. That ranking justified tuning a few exact dispatch paths instead of sweeping every kernel.
+- For one workload, retaining a `[64, 512]` dropout-mask tile in shared memory across two phases removed a second global read. The score kernel improved from 1.861 ms to 1.814 ms and the complete API from 2.129 ms to 2.064 ms. The reusable lesson is to price eliminated traffic against the added resident storage and live range.
+- A `VEC=2` masked-row variant improved one hot row kernel from 1.228 ms to 0.839 ms with unchanged registers, shared memory, and occupancy. Matching NCU results instead showed more eligible warps and higher compute/DRAM utilization. Tune vector width and tile aspect ratio as scheduler and transaction hypotheses, not occupancy knobs alone.
+- Larger tiles, extra warp-specialized epilogues, partial tensor-memory residency, TMA mask loads, atomic/workspace reductions, cache-hint changes, and several persistent schedules were neutral or slower. Preserve these failures so later work does not repeat a search whose added synchronization, traffic, or live state already lost on the same target and workload.
+- Reusing a lower-precision intermediate was rejected because it changed the required FP32 arithmetic after BF16 rounding. Precision and rounding are correctness constraints unless the user explicitly changes the contract.
+
+Do not copy the example's vector width, tile, storage placement, or dispatch thresholds to another kernel. Reuse the evidence pattern: rank, hypothesize, validate, measure, explain, and record rejected candidates.
 
 ## Tile scheduling and persistence
 
@@ -174,6 +211,8 @@ Use distinct CGA layouts for operands whose broadcast dimensions differ. A commo
 The MoE kernel fuses ragged gather, scaled matmul, bias, SwiGLU, and output scaling. The benefit comes from avoiding intermediate tensors and additional launches, but the fusion also creates separate activation-load, weight-load, MMA, and epilogue pressure.
 
 When adding a fused operation, measure end-to-end bytes and latency, then rebalance buffer counts, register budgets, and epilogue subtiles. Do not judge the fusion only by the inner MMA rate.
+
+For data reused across phases, compare the minimum global traffic before and after the change with generated global/shared/TMEM instruction counts. A second global read may be worth replacing with shared-memory retention; it may also be cheaper than reducing resident blocks or extending a live range across a long reduction. Measure both the changed kernel and the complete entry point.
 
 ## Pipelines and warp specialization
 

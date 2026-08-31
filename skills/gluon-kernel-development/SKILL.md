@@ -23,7 +23,7 @@ At the end of every task, preserve the template and append one entry using its f
 
 - the task scope, target, workload, and relevant code paths, symbols, commits, or minimal excerpts;
 - the initial assumption and the metric change it predicted;
-- correctness and performance ground truth, including the oracle/tolerance, Proton baseline and result, and any generated-code or targeted NCU evidence;
+- correctness and performance ground truth, including the oracle/tolerance, named comparator and timing boundaries, exact-dispatch hotspot ranking, Proton baseline and result, device/enqueue/wall split when relevant, and any generated-code or targeted NCU evidence;
 - successful optimizations with measured evidence;
 - failed or rejected optimizations, including unchanged/regressed metrics and the reason they were rejected;
 - the final outcome, remaining uncertainty, and validation status.
@@ -52,6 +52,8 @@ Use `none` when a category was not exercised; do not omit it. Do not label an op
 1. **Establish a correct Proton baseline.**
    - Apply [Correctness checks](references/correctness-checks.md), then define the measurement contract in [Profiling, benchmarking, and autotuning](references/profiling-benchmarking-autotuning.md): target, workload, cache policy, timed boundary, warmup/repetitions, complete kernel configuration, and byte or FLOP formula.
    - Use Proton first for `time/ms`, `avg_time/ms`, effective GB/s or TFLOP/s, and relevant launch/configuration metadata. Always report latency with the rate and keep Proton as the authoritative before/after measurement.
+   - Name every comparator and timing boundary. Do not conflate an evaluator reference, a supplied baseline column, a locally measured framework baseline, a theoretical or published target, and the current kernel. Compute speedups only from compatible measurements.
+   - Profile the exact dispatch over the representative workload suite. Rank total time by workload and by kernel/component before selecting a hot path; retain per-workload results so an aggregate win cannot hide an important regression.
    - Use `nvidia-smi` or `rocm-smi` to identify the GPU and operating state. Derive theoretical bandwidth and dtype-specific compute bounds from that configuration and vendor specifications; management tools may not expose every peak directly.
 2. **Inspect the generated GPU code.**
    - Inspect available compiler IR and PTX/SASS or AMDGPU/GCN for layout conversions, scalarized or uncoalesced accesses, redundant traffic, local-memory operations or spills, missing expected instructions, excess synchronization, or avoidable control flow.
@@ -66,6 +68,8 @@ Use `none` when a category was not exercised; do not omit it. Do not label an op
    2. Choose deliberately between non-persistent and persistent scheduling. For matrix-multiplication-related kernels, try persistence to hide or amortize prologue and epilogue latency, and retain it only when representative Proton measurements improve.
    3. Avoid layout conversions by keeping producer, consumer, memory, and instruction layouts compatible end to end. Move or combine unavoidable conversions so they are not repeatedly paid in the hot loop.
    4. Define autotuning knobs last. Constrain the search to parameters that can affect the identified bottleneck and reject invalid layout, alignment, instruction, shared-memory, register, tensor-memory, and target combinations before timing.
+   - For multi-kernel or shape-dispatched entry points, optimize the measured Pareto-dominant workloads and components first. Consider tile aspect ratio, vector width, warp count, residency of reused auxiliary data, and overlap of independent work as separate hypotheses; measure the complete API as well as the changed kernel.
+   - Keep numerical semantics fixed unless the user explicitly permits a tradeoff. An apparently faster fused intermediate, workspace, atomic reduction, or lower-precision resident value is invalid if it changes the required rounding or accumulation contract.
    - After each change, rerun [Correctness checks](references/correctness-checks.md), inspect generated code and resources, and repeat the Proton benchmark. Keep only faster, correct candidates.
    - For retained candidates, repeat only the matching NCU pass with identical collection settings on baseline and candidate. Connect the source change to generated-code and profiler changes. Proton determines whether performance improved; NCU explains why.
 

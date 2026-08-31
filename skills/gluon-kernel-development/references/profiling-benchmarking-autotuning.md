@@ -27,6 +27,15 @@ Use `nvidia-smi` or `rocm-smi` to identify the target and operating state. Obtai
 
 Compile before timing. Allocate stable inputs and outputs once. Reset outputs between trials for atomics, accumulation, aliasing, or persistent state. Compare baseline and candidate with identical synchronization and cold- or warm-cache behavior.
 
+### Keep comparator identities separate
+
+Record each comparator as a tuple of implementation, source, target, timed boundary, workload aggregation, and statistic. An evaluator-reported reference, a supplied baseline table, a locally timed framework implementation, a published optimized result, and a modeled hardware target are different evidence even when each is labeled "baseline" or "SOL."
+
+- Compute a speedup only when numerator and denominator use compatible targets, inputs, timing boundaries, cache policies, and aggregation.
+- Otherwise present the values side by side and explain the mismatch; do not silently normalize them.
+- Report per-workload latency alongside an aggregate. Use a weighted arithmetic mean for the expected latency of a known workload distribution, or an unweighted arithmetic mean only when shapes are intentionally equiprobable. A geometric mean summarizes multiplicative ratios but is not expected latency.
+- Distinguish the arithmetic mean of per-workload latencies, the mean of per-workload speedups, and the speedup of two means; they answer different questions.
+
 ## 2. Start with Proton
 
 Proton is the first profiling layer because it can attribute GPU time to named scopes and kernels while carrying the work metadata needed for derived rates.
@@ -44,6 +53,17 @@ Collect only metrics needed to rank kernels and candidate changes:
 | Did launch/configuration change? | Triton launch metadata and custom `(pty)` metrics | Tile, grid, stages, CTA count, or other configuration properties |
 
 Effective work is algorithmic work, not automatically hardware traffic. State the formula. For example, dense GEMM commonly uses `2 * M * N * K` FLOPs, while a copy counts one read and one write. Correct the formula for causal masking, sparsity, routing, quantization, fusion, padding, and reduction kernels.
+
+### Profile the exact dispatch and rank hot work
+
+For a shape-dispatched or multi-kernel entry point, profile the final dispatch rather than a convenient surrogate kernel. Cover the representative workload suite with the production stream and dependency structure, then aggregate:
+
+- API or scope time by workload shape or workload class;
+- summed kernel time by component, such as row construction, matrix compute, reduction, or output;
+- each workload's contribution to total time; and
+- launch count and configuration for every selected path.
+
+Use the resulting Pareto ranking to choose the next kernel and shape. A component that dominates one large shape may be irrelevant to the overall distribution, while small shapes may be dominated by launch or host latency. Recompute the ranking after a retained change because the bottleneck can move.
 
 ### Minimal Proton pattern
 
@@ -82,6 +102,16 @@ Use `proton-viewer --list` when metric availability is unclear. Filter to the ta
 - If a candidate is not faster in a clean Proton comparison, do not use NCU to redefine it as an improvement. NCU may still explain the regression.
 
 Proton PC sampling and intra-kernel instrumentation are optional intermediate tools when source attribution or partition timing is needed. They add overhead and are not required for the initial rate comparison.
+
+### Separate device, enqueue, and synchronized wall time
+
+For multi-kernel, multi-stream, or launch-heavy APIs, measure these boundaries independently:
+
+- **Steady device time:** GPU-event time for the intended stream/dependency graph after warmup.
+- **CPU enqueue time:** host time to issue the work without forcing completion.
+- **Isolated wall time:** entry-to-device-synchronize time for one invocation.
+
+CPU enqueue can overlap GPU execution, so do not add enqueue time to device time. Compare wall and device measurements to estimate unhidden host or launch contribution, using independent repetitions for each boundary. Use device time to diagnose kernels and isolated wall time to judge user-visible API latency. If small workloads are wall-bound while large workloads are kernel-bound, optimize them as different workload classes.
 
 ## 3. Inspect generated code before NCU
 
@@ -190,6 +220,8 @@ Interpretation:
 - Many eligible warps with `not_selected` samples means the scheduler already has alternatives; reducing that percentage is not a useful objective by itself.
 - Healthy issue rate with a saturated target pipeline usually means the kernel is throughput-bound, not stall-bound.
 
+Do not use unchanged occupancy as evidence that a scheduling change failed. In one GB200 attention-backward row kernel, vectorizing two elements per lane reduced latency from 1.228 ms to 0.839 ms while registers per thread, shared memory, and achieved occupancy were unchanged; eligible warps per scheduler and compute/DRAM utilization increased instead. Treat those numbers as a mechanism example, not a portable configuration.
+
 Only proceed to detailed stall attribution when issue slots are being lost.
 
 ### Pass C: register pressure and spilling
@@ -277,6 +309,7 @@ Change one mechanism at a time. A useful explanation connects source change to g
 7. Keep cache behavior identical, or report cold and warm cache separately.
 8. Cover representative shape classes, including boundary-heavy and ragged cases.
 9. Report latency, variability, work formula, effective rate, and complete kernel configuration.
+10. For a workload suite, publish per-workload results, the weighting rule, the aggregate statistic, and the count of wins/regressions. Reprofile the exact final dispatch rather than reconstructing its result from stale component measurements.
 
 ## 7. Autotune after identifying the bottleneck
 
