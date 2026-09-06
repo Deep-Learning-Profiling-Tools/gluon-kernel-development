@@ -1,22 +1,24 @@
 # Profiling, Benchmarking, and Autotuning
 
-Use this reference when comparing a Gluon kernel with a baseline or improving an existing kernel. Apply [Correctness checks](correctness-checks.md) before measuring the baseline and to every retained candidate or autotuning winner.
+Use this reference when comparing a Gluon kernel with a baseline or improving an existing kernel. Use [staged correctness checks](correctness-checks.md) to numerically screen candidates and qualify promoted paths.
 
-The workflow is deliberately top-down:
+Start with the requested measurement boundary and the actual production dispatch. Use Proton for baseline and candidate latency, source/generated code to form hypotheses, and constrained tuning to test them. Escalate to PC sampling, intra-kernel instrumentation, or targeted hardware counters only when a specific question remains. Detailed counters may diagnose a baseline, regression, or winner; they are not mandatory for every task.
 
-1. Use Proton to establish whether the kernel is slow and whether a change improved end-to-end performance.
-2. Inspect generated GPU code for obvious structural problems.
-3. Use a small Nsight Compute pass to determine whether the kernel exposes enough parallelism.
-4. Collect only the detailed NCU section needed to test the remaining hypothesis: spills, stalls, instruction mix, or memory behavior.
-5. Autotune only bottleneck-relevant, valid configurations.
+Proton is the default GPU timing authority, not a substitute for defining the metric. Honor explicit evaluator/tool requirements and label substitutions. Never replace uninstrumented benchmark results with replayed or instrumented duration.
 
-Proton decides whether performance improved. NCU explains why. Never replace an unprofiled benchmark result with NCU's replayed duration.
+## Find the relevant procedure
+
+- [Measurement contract](#1-establish-the-measurement-contract): timing boundaries, cache policy, hardware and runtime identity.
+- [Proton](#2-start-with-proton) and [generated code](#3-inspect-generated-code-before-ncu): initial evidence.
+- [Optional NCU diagnosis](#4-use-ncu-as-a-targeted-escalation): parallelism, stalls, instruction mix, and physical traffic.
+- [Comparisons](#5-compare-baseline-and-candidate-correctly), [reproducibility](#6-benchmark-reproducibly), and [autotuning](#7-autotune-after-identifying-the-bottleneck): promotion evidence.
+- [Proton instrumentation](proton-instrumentation.md): partition scopes, handoff events, and PC attribution.
 
 ## 1. Establish the measurement contract
 
 Before changing the kernel, record:
 
-- GPU model, architecture, SM count, clocks/power state, and relevant software versions;
+- GPU model/identity, architecture, SM count, clocks/power state, and compiler/runtime/profiler versions or commits;
 - shape, dtype, strides, alignment, input distribution, and cache policy;
 - grid, tile sizes, `num_warps`, `num_ctas`, stages, buffers, layouts, and specialized instructions;
 - latency statistic, warmup/repetition policy, and variability;
@@ -25,16 +27,35 @@ Before changing the kernel, record:
 
 Use `nvidia-smi` or `rocm-smi` to identify the target and operating state. Obtain peak bandwidth and dtype-specific compute throughput from the target's vendor specifications; management tools do not necessarily report all theoretical limits.
 
-Compile before timing. Allocate stable inputs and outputs once. Reset outputs between trials for atomics, accumulation, aliasing, or persistent state. Compare baseline and candidate with identical synchronization and cold- or warm-cache behavior.
+Trace entrypoint, effective overrides, descriptors, grid, workspace, launch order, and stream policy. Freeze the source/configuration and deployed baseline before edits. A legacy tuner table or a similarly named kernel may not be the active implementation.
+
+Compile before timing. Match allocation and input-address behavior to the evaluator or application: stable buffers, rotating addresses, fresh outputs, copies, and cache clearing are different contracts. Exclude only setup that is outside the intended boundary; include required padding, packing, initialization, reductions, and pointer updates. Reset mutable state where needed without hiding required per-call work.
+
+Record actual clock/throttle state across trials when practical. A matching nominal clock does not make different GPUs equivalent. Do not change clocks, power policy, or device state without authorization. Retune when the compute-to-memory balance or evaluator contract changes.
+
+### Choose the timing quantity explicitly
+
+| Quantity | Definition | Interpretation |
+| --- | --- | --- |
+| Kernel-duration sum | Sum of included kernel durations | Executing kernel work; counts overlap multiple times and excludes launch gaps |
+| GPU elapsed span | Last included GPU activity end minus first start | Completion interval including internal gaps and concurrent execution |
+| GPU active interval union | Length of merged included activity intervals | Time with at least one included activity executing |
+| Host enqueue time | Entry to return without final device wait | CPU submission path; can overlap GPU execution |
+| Synchronized wall time | Entry through completion synchronization | Application-visible time under that synchronization policy |
+
+Compute gap time as span minus interval union from the same invocation. Sum minus union is overlap multiplicity, not necessarily the duration with two or more active kernels. Do not infer overlap by subtracting medians collected in different runs.
+
+A GPU span excludes CPU work before its first activity and after its last, but includes host-induced gaps between launches. CUDA events can also include submission gaps; correct multi-stream event timing requires joining all branches. Do not add CPU enqueue time to GPU time. Use an unprofiled host control when profiling hooks perturb short CPU paths.
+
+A kernel-only trace cannot claim to cover copies or other unrecorded GPU operations. Verify backend activity coverage, expected launch counts, nesting, and stream IDs; reject incomplete scopes. Test trace accounting with serial, overlapping, gapped, and missing-activity examples.
+
+CUDA graph replay is a separate execution protocol. Use it for performance selection only when it matches the requested runtime, not to conceal eager launch costs. Warmup must cover lazy modules, descriptors, allocations, and profiler startup effects.
 
 ### Keep comparator identities separate
 
-Record each comparator as a tuple of implementation, source, target, timed boundary, workload aggregation, and statistic. An evaluator-reported reference, a supplied baseline table, a locally timed framework implementation, a published optimized result, and a modeled hardware target are different evidence even when each is labeled "baseline" or "SOL."
+Record implementation, source, target, timing boundary, cache policy, aggregation, and statistic for every comparator. An evaluator reference, supplied baseline table, local framework run, published optimized result, and theoretical floor are not interchangeable. Calculate speedups only from compatible measurements; otherwise present them with explicit caveats.
 
-- Compute a speedup only when numerator and denominator use compatible targets, inputs, timing boundaries, cache policies, and aggregation.
-- Otherwise present the values side by side and explain the mismatch; do not silently normalize them.
-- Report per-workload latency alongside an aggregate. Use a weighted arithmetic mean for the expected latency of a known workload distribution, or an unweighted arithmetic mean only when shapes are intentionally equiprobable. A geometric mean summarizes multiplicative ratios but is not expected latency.
-- Distinguish the arithmetic mean of per-workload latencies, the mean of per-workload speedups, and the speedup of two means; they answer different questions.
+For suites, retain per-workload latency and win/regression counts. Weight arithmetic means by the intended workload distribution; an unweighted mean assumes equal case weight. A geometric mean summarizes multiplicative ratios, not expected latency. The mean of speedups and the speedup of means answer different questions.
 
 ## 2. Start with Proton
 
@@ -49,21 +70,10 @@ Collect only metrics needed to rank kernels and candidate changes:
 | Where is GPU time spent? | `time/ms`, `avg_time/ms`, `time/%` | Kernel/scope latency and contribution to the profiled region |
 | Is compute work improving? | `flops8`, `flops16`, `flops32`, or `flops64` plus `tflop*/s` | Effective arithmetic rate for the stated work formula |
 | Is data movement improving? | `bytes` plus `gbyte/s` or `tbyte/s` | Effective traffic rate for the stated byte formula |
-| Is host work material? | `cpu_time` from `cpu_timed_scope` | Host preprocessing or launch-side overhead |
+| Is host work material? | `cpu_time` plus an unprofiled host control | Hooks can perturb short launch paths; not GPU execution time |
 | Did launch/configuration change? | Triton launch metadata and custom `(pty)` metrics | Tile, grid, stages, CTA count, or other configuration properties |
 
-Effective work is algorithmic work, not automatically hardware traffic. State the formula. For example, dense GEMM commonly uses `2 * M * N * K` FLOPs, while a copy counts one read and one write. Correct the formula for causal masking, sparsity, routing, quantization, fusion, padding, and reduction kernels.
-
-### Profile the exact dispatch and rank hot work
-
-For a shape-dispatched or multi-kernel entry point, profile the final dispatch rather than a convenient surrogate kernel. Cover the representative workload suite with the production stream and dependency structure, then aggregate:
-
-- API or scope time by workload shape or workload class;
-- summed kernel time by component, such as row construction, matrix compute, reduction, or output;
-- each workload's contribution to total time; and
-- launch count and configuration for every selected path.
-
-Use the resulting Pareto ranking to choose the next kernel and shape. A component that dominates one large shape may be irrelevant to the overall distribution, while small shapes may be dominated by launch or host latency. Recompute the ranking after a retained change because the bottleneck can move.
+Scope duration aggregation may be a kernel sum, not elapsed span; inspect the helper/backend before interpreting it. Effective work is algorithmic work, not automatically hardware traffic. State the formula. For example, dense GEMM commonly uses `2 * M * N * K` FLOPs, while a copy counts one read and one write. Correct the formula for causal masking, sparsity, routing, quantization, fusion, padding, and reduction kernels.
 
 ### Minimal Proton pattern
 
@@ -85,6 +95,8 @@ with proton.scope(f"kernel [M={M}, N={N}, K={K}]", scope_metrics):
 proton.finalize(session)
 ```
 
+This snippet demonstrates attribution, not a statistically complete benchmark. Compile/warm outside the measured scope, repeat with the chosen cache policy, and select the statistic explicitly. Host scopes do not instrument device instructions.
+
 View the outcome metrics without collecting hardware counters:
 
 ```bash
@@ -96,22 +108,16 @@ Use `proton-viewer --list` when metric availability is unclear. Filter to the ta
 
 ### Proton decision point
 
+Profile the exact dispatch across representative workload classes. Rank total time both by workload and by component, retaining launch counts and effective configurations. Prioritize the intersection that matters to the requested objective, including frequent or latency-critical small shapes. Recompute the ranking after promotion; a new bottleneck can emerge.
+
 - If latency is noisy, fix the benchmark before profiling deeper.
 - If effective GB/s is already near the relevant machine bound, prioritize traffic reduction, fusion, or locality rather than more occupancy.
 - If TFLOP/s is low, the cause is still unknown: parallelism, dependency latency, instruction mix, spills, memory feeding, or synchronization can all limit compute rate.
 - If a candidate is not faster in a clean Proton comparison, do not use NCU to redefine it as an improvement. NCU may still explain the regression.
 
-Proton PC sampling and intra-kernel instrumentation are optional intermediate tools when source attribution or partition timing is needed. They add overhead and are not required for the initial rate comparison.
+Proton PC sampling and intra-kernel instrumentation are optional when source attribution or partition timing is needed. See [their separate procedure](proton-instrumentation.md). Their durations/resources are not production benchmarks.
 
-### Separate device, enqueue, and synchronized wall time
-
-For multi-kernel, multi-stream, or launch-heavy APIs, measure these boundaries independently:
-
-- **Steady device time:** GPU-event time for the intended stream/dependency graph after warmup.
-- **CPU enqueue time:** host time to issue the work without forcing completion.
-- **Isolated wall time:** entry-to-device-synchronize time for one invocation.
-
-CPU enqueue can overlap GPU execution, so do not add enqueue time to device time. Compare wall and device measurements to estimate unhidden host or launch contribution, using independent repetitions for each boundary. Use device time to diagnose kernels and isolated wall time to judge user-visible API latency. If small workloads are wall-bound while large workloads are kernel-bound, optimize them as different workload classes.
+For `triton.testing.do_bench_proton`, inspect the installed implementation: `warmup` and `rep` may be millisecond budgets rather than iteration counts, and the return statistic must be selected explicitly. A helper may use CUDA events to estimate repetitions but report Proton kernel sums. Verify its cache-clear placement and activity coverage. For concurrent elapsed latency, use timestamp spans instead of assuming a scoped duration sum is overlap-aware.
 
 ## 3. Inspect generated code before NCU
 
@@ -124,11 +130,15 @@ Inspect the available TTGIR, LLVM IR, PTX/SASS, or AMD target code for obvious s
 - redundant loads, stores, address arithmetic, barriers, waits, or control flow;
 - register, shared-memory, and code-size growth between versions.
 
-Generated code forms a hypothesis. It does not establish the runtime bottleneck or prove a speedup.
+Generated code forms a hypothesis. It does not establish the runtime bottleneck or prove a speedup. Check final assembly/resources as well as IR: the assembler can introduce spills after PTX generation. Static instruction counts are not dynamic counts or physical traffic.
+
+Confirm that the proposed knob affects the intended operation. Ordinary cache modifiers need not affect TMA, and a vector layout may remain scalarized by alignment or masks. Compare normalized executable instructions/resources separately from binary hashes: debug data and source locations can change hashes without changing execution.
+
+Verify distinct code for factory-generated candidates and correct specialization keys. Configuration names must match their actual parameter role; a value called `stages` that reaches a vector-width parameter is not a pipeline experiment.
 
 ## 4. Use NCU as a targeted escalation
 
-Nsight Compute applies to NVIDIA kernels. Section and metric availability varies by GPU and NCU version, so inspect the local installation first:
+Nsight Compute applies to NVIDIA kernels. On AMD, use available ROCm profiling tools for the same diagnostic question and state the substitution; do not require NVIDIA counters. Section and metric availability varies by GPU and NCU version, so inspect the local installation first:
 
 ```bash
 ncu --list-sets
@@ -138,7 +148,7 @@ ncu --query-metrics
 
 Do not begin with `--set full`. Hardware counters may require multiple kernel replays; source-level SASS metrics can require software patching. Broad collection increases runtime, perturbs cache/state, and makes before/after comparison harder.
 
-Isolate one kernel and one representative launch with `--kernel-name`, `--launch-skip`, and `--launch-count`. Save reports for baseline and candidate. Use the smallest section set that answers the current question.
+Isolate one warmed representative launch with `--kernel-name`, `--launch-skip`, and `--launch-count`; verify the actual symbol, including generic factory names. Save matched reports when comparing mechanisms. Use the smallest section set that answers the question. If a run hangs, bound retries and try a minimal launch-stat canary plus an unprofiled control; do not increase collection size or reset devices without authorization.
 
 Prefer sections because they carry compatible metrics and rules. When a single raw metric is enough, query its exact suffix on the local GPU before collecting it. Representative names include:
 
@@ -175,7 +185,7 @@ Read parallelism in this order:
 3. **Theoretical occupancy:** the residency allowed by registers, shared memory, block size, and cluster size.
 4. **Achieved occupancy or active warps:** whether the expected resident warps are actually active.
 
-These quantities answer different questions. High occupancy does not guarantee useful issue parallelism, and low occupancy is not automatically bad if the kernel saturates its target pipeline.
+These quantities answer different questions. High occupancy does not guarantee useful issue parallelism, and low occupancy is not automatically bad if the kernel saturates its target pipeline. Check physical CTAs versus logical clusters and generated warp counts. If a profiler reports inconsistent derived values, such as infinite waves or zero theoretical occupancy for an executing specialized kernel, verify metadata and report those fields as unreliable rather than tuning against them.
 
 Use the result to choose the next pass:
 
@@ -220,7 +230,7 @@ Interpretation:
 - Many eligible warps with `not_selected` samples means the scheduler already has alternatives; reducing that percentage is not a useful objective by itself.
 - Healthy issue rate with a saturated target pipeline usually means the kernel is throughput-bound, not stall-bound.
 
-Do not use unchanged occupancy as evidence that a scheduling change failed. In one GB200 attention-backward row kernel, vectorizing two elements per lane reduced latency from 1.228 ms to 0.839 ms while registers per thread, shared memory, and achieved occupancy were unchanged; eligible warps per scheduler and compute/DRAM utilization increased instead. Treat those numbers as a mechanism example, not a portable configuration.
+Unchanged occupancy does not imply unchanged latency hiding: instruction scheduling or vectorization can improve eligibility and throughput within the same residency envelope.
 
 Only proceed to detailed stall attribution when issue slots are being lost.
 
@@ -256,7 +266,7 @@ Group the result by mechanism:
 | No instruction / branch resolving | Instruction fetch, large control flow, or divergence |
 | Not selected | Usually enough eligible warps; not itself a reason to add occupancy |
 
-Attribute a stall to the producer when the tool provides attributed scoreboard stalls; the instruction waiting may be on a different source line. Compare absolute samples, issued instructions, and total kernel latency—not only percentages, which can rise when another stall disappears.
+Attribute a stall to the producer when the tool provides attributed scoreboard stalls; the instruction waiting may be on a different source line. Compare absolute samples only under matched exposure and collection settings, plus issued instructions and uninstrumented kernel latency—not only percentages, which can rise when another stall disappears. Match the exact binary/PC and inspect surrounding instructions; a sampled poll or branch identifies a wait site, not automatically the producer causing it. Do not equate different profilers' stall taxonomies.
 
 For a warp-specialized kernel, separate load, MMA, epilogue, and scheduler partitions where possible. A global average can hide one starved critical partition and several idle helper partitions.
 
@@ -284,9 +294,9 @@ Then examine DRAM/L2 throughput and bytes, cache hit rate, requested versus actu
 
 ## 5. Compare baseline and candidate correctly
 
-Use Proton profiles for the definitive latency and throughput comparison. Use matching NCU sections and the same isolated launch to compare explanations.
+Use Proton profiles for the definitive latency and throughput comparison. If collecting NCU evidence, use matching sections and the same isolated launch to compare explanations.
 
-Record a compact table:
+Record only the layers actually collected; omit unavailable counters rather than requiring another profiling pass:
 
 | Layer | Baseline | Candidate | Meaning |
 | --- | --- | --- | --- |
@@ -296,20 +306,21 @@ Record a compact table:
 | Resources | registers, spills, shared memory | same metrics | What resource tradeoff changed? |
 | Targeted detail | top stalls or instruction categories | same metrics | Does the identified mechanism explain the timing? |
 
-Change one mechanism at a time. A useful explanation connects source change to generated-code change, to a targeted profiler change, to lower Proton latency.
+Use one-mechanism controls for causal claims. Jointly tuned changes may be valid wins without identifying each knob's contribution; label them as combined changes. A refactored control must be compared with production before assuming it is performance-neutral.
+
+Measure the complete producer/consumer path as well as diagnostic components. Isolated cold-cache medians need not sum to the actual sequence. Concurrent kernels can individually slow down while the full span improves. Compare backend implementations at equivalent precision and complete boundaries, including different preprocessing/fusion costs; a losing bounded search is not evidence of a language-level limitation.
+
+Confirm the deployed artifact against a frozen deployed baseline with the same runner. Do not attribute source-wrapper versus raw-launch timing differences to a kernel change. Changed debug metadata is not a kernel optimization; unchanged-case fluctuations are controls, not wins. State the aggregation formula and workload weights when summarizing a suite.
 
 ## 6. Benchmark reproducibly
 
-1. Fix the device, inputs, output semantics, stream, and benchmark utility.
-2. Compile every compared kernel before measurement.
-3. Warm up until compilation and cold-start effects are absent.
-4. Ensure the timer provides required device synchronization.
-5. Reset mutable state between trials.
-6. Use enough repetitions and independent trials to expose noise.
-7. Keep cache behavior identical, or report cold and warm cache separately.
-8. Cover representative shape classes, including boundary-heavy and ragged cases.
-9. Report latency, variability, work formula, effective rate, and complete kernel configuration.
-10. For a workload suite, publish per-workload results, the weighting rule, the aggregate statistic, and the count of wins/regressions. Reprofile the exact final dispatch rather than reconstructing its result from stale component measurements.
+1. Freeze the baseline and contract. Use the same runtime, hardware state, cache/address policy, and output semantics for paired trials.
+2. Complete compilation before benchmarking; parallel CPU compilation is useful, but keep GPU profiling serial to avoid external contention.
+3. Warm each path and the profiler, synchronize launch errors, and reset only required mutable state. Do not time sanitizer or intra-kernel-instrumented binaries.
+4. Alternate or randomize baseline/candidate order across independent sessions. Record raw samples and an explicit statistic, not only the fastest run.
+5. Declare a materiality/noise threshold before selection. Require repeatable paired improvement; use identical-binary controls to detect environmental drift.
+6. Recheck finalists with fresh inputs/addresses and independent trials through the actual export. Small screening wins may disappear; retain the simpler baseline when unresolved.
+7. Report latency, variation, work formula, effective rate, and full configuration. Separate measured deltas, modeled explanations, and untested cases.
 
 ## 7. Autotune after identifying the bottleneck
 
@@ -320,18 +331,24 @@ Tune only parameters that can affect the established bottleneck:
 - resource balance: tile shape, epilogue subtile, partition warp/register budgets;
 - data movement: layout, swizzle, vector width, TMA or async-copy choice;
 - compute: instruction shape, operand placement, accumulation strategy;
-- cooperation: `num_ctas` and CGA layout when reuse can repay synchronization.
+- cooperation: `num_ctas` and CGA layout when reuse can repay synchronization;
+- permitted execution policy: launch order, stream overlap, and worker allocation;
+- code generation: legal runtime/static loops, register budgets, and effective cache/packed-operation choices.
 
 Reject candidates that violate divisibility, alignment, layout ownership, instruction availability, shared-memory, register, tensor-memory, or target constraints before timing. Do not tune semantic choices such as accumulation precision unless the user explicitly permits that tradeoff.
 
 Use keys that distinguish workload classes with different winners: effective dimensions, dtype/packing, stride or transposition class, causal mode, routing/sparsity class, and architecture when necessary. Avoid keys that do not change launch geometry or the likely bottleneck.
+
+Persist candidate outcomes with source/configuration, compiler/assembler, target, and protocol identity—not numeric candidate positions. Do not skip a candidate because an older compiler failed a similarly numbered entry. Include actual production and all claimed implementation families; label a bounded or staged search honestly.
+
+Tune isolated kernels to shortlist, then combine promising producer/consumer choices and permitted stream policies under the full boundary. Resource and cache interactions mean isolated winners need not compose. Revisit selection after compiler, clocks, precision, runtime, or measurement-policy changes.
 
 After tuning:
 
 - rerun the full correctness matrix on every selected winner;
 - rebenchmark winners outside the tuning loop;
 - run the Proton comparison again;
-- use only the relevant NCU pass to explain the winning change;
+- optionally collect matching targeted counters or partition traces if a causal explanation remains necessary;
 - report the search parameters, constraints, valid count, winner, tuning cost, and held-out results.
 
 A compact Gluon autotune pattern is available in [the API usage reference](api-usage-reference.md#autotuning-pattern), and example-derived search strategies are summarized in [the performance reference](performance-reference.md#autotuning-workflow).
@@ -342,9 +359,9 @@ Keep claims distinct:
 
 - **Reasoned:** source and data/control-flow analysis.
 - **Compiled:** generated IR or target-code confirmation.
-- **Executed:** correctness test on a named target.
+- **Executed:** completed launches and stated numerical checks on a named target; report sanitizer qualification separately.
 - **Measured:** Proton/benchmark result with stated methodology.
-- **Explained:** targeted NCU evidence consistent with the measured change.
+- **Explained:** controlled ablation, generated-code analysis, or targeted profiler evidence supports a stated mechanism; name the evidence and its limits, rather than implying all hardware causes are proven.
 - **Unverified:** blocked by unavailable hardware, dependencies, or permissions.
 
 NCU section names and collection behavior are version-dependent. Consult the local `ncu --list-sections` output and NVIDIA's [Nsight Compute Profiling Guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html) rather than copying a full metric list from another machine.

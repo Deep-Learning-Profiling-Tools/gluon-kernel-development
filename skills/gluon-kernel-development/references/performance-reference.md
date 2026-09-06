@@ -1,6 +1,6 @@
 # Gluon Performance Strategy Reference
 
-This is a compact tuning guide distilled from the 14 Gluon tutorials and every Python module under `python/examples/gluon`. Tutorial guidance uses the snapshot documented in [api-usage-reference.md](api-usage-reference.md); the complete-example inventory was reviewed at Triton commit `c349ce522e996cf0662249caa47b5d97a1748330` (2026-08-30).
+This tuning guide combines tutorial patterns with general lessons from measured kernel experiments. The example inventory covers the 14 Gluon tutorials and every Python module under `python/examples/gluon`. Tutorial guidance uses the snapshot documented in [api-usage-reference.md](api-usage-reference.md); the complete-example inventory was reviewed at Triton commit `c349ce522e996cf0662249caa47b5d97a1748330` (2026-08-30).
 
 Treat every tile size, stage count, warp count, register budget, and scheduler threshold as an example-specific hypothesis. Preserve the mechanism and constraints, then remeasure on the target GPU and representative workloads.
 
@@ -9,7 +9,7 @@ Treat every tile size, stage count, warp count, register budget, and scheduler t
 | Tuning question | Section | Strongest examples |
 | --- | --- | --- |
 | What should be measured? | [Measure the bottleneck](#measure-the-bottleneck) | attention, convolution, matmul, MoE |
-| How should a multi-kernel workload be prioritized? | [Workload-directed optimization](#workload-directed-optimization) | measured attention-backward case study |
+| Can work or intermediate storage be eliminated? | [Algorithm and materialization](#algorithm-and-materialization) | contractions, reductions, fused pipelines |
 | How should tiles be ordered and assigned? | [Tile scheduling and persistence](#tile-scheduling-and-persistence) | attention, convolution, multi-CTA matmul, MoE |
 | Which tile and resource knobs matter? | [Tiles, instructions, and resources](#tiles-instructions-and-resources) | convolution, multi-CTA matmul, block-scaled matmul |
 | How should data reach the compute pipe? | [Data movement and locality](#data-movement-and-locality) | convolution, block-scaled matmul, MoE |
@@ -38,6 +38,10 @@ Use `nvidia-smi` or `rocm-smi` to identify the device and its clocks/power state
 
 The MoE example prints both achieved TFLOP/s and TB/s against explicit peaks. Keep that format, but replace its hard-coded peaks with bounds for the actual machine.
 
+Use `max(useful_flops / compute_peak, compulsory_bytes / bandwidth_peak)` as an optimistic floor, with consistent units and the correct dense/sparse instruction precision. Keep three byte models distinct: compulsory logical traffic, configuration-specific requests including reloads/padding, and measured physical traffic at a named cache/memory level. Repeated requests may hit cache; request TB/s is not DRAM TB/s.
+
+Include padded/executed FLOPs, serial tiles per CTA, physical CTA/cluster counts, residency limits, and partial-wave fill when ranking configurations. Calibrate against measurements and retain several plausible families. A model identifying a bandwidth floor does not establish that measured execution saturates HBM; low eligibility, dependency chains, or epilogue issue throughput may dominate. Validate model rankings on held-out workloads rather than reporting training fit as predictive accuracy.
+
 ### Control the timing boundary
 
 - Allocate tensors, descriptors, workspaces, and routing metadata outside the timed region unless production execution rebuilds them every call.
@@ -46,43 +50,17 @@ The MoE example prints both achieved TFLOP/s and TB/s against explicit peaks. Ke
 - Cache behavior is part of the experiment. The attention example avoids a graph helper when it needs L2 clearing; the multi-CTA matmul example explicitly clears L2 between profiled repetitions.
 - Validate the selected kernel before profiling. Profiler counters explain a timing result; they do not establish improvement.
 
-Use Proton first for latency plus effective GB/s or TFLOP/s. Inspect NCU stall reasons only after a faster, correct candidate exists.
+Use Proton first for latency plus effective GB/s or TFLOP/s under the requested boundary. Detailed counters or [partition instrumentation](proton-instrumentation.md) may diagnose a baseline, regression, or winner when needed; neither is a mandatory stage. See [measurement contracts](profiling-benchmarking-autotuning.md#1-establish-the-measurement-contract) before comparing isolated and complete pipelines.
 
-## Workload-directed optimization
+## Algorithm and materialization
 
-### Rank the complete dispatch before tuning a component
+Write the computation with shapes and named free/reduction axes before changing it. For batched GEMM `A[B,M,K] @ X[B,K,N]`, a plain output-N sum can move to `A @ X.sum(N)`; an intervening coefficient `C[B,M,N]` generally prevents reducing bare X. Another contraction order may be legal, but preserve shared indices, nonlinear operations, masks, and finite-precision casts.
 
-For a workload suite or shape-dispatched API, profile the exact entry point and aggregate total time along two axes: workload shape and kernel/component. Optimize the intersection of the dominant workload and dominant component first. Keep per-shape results because an unweighted mean can hide a regression on a frequent or latency-critical shape.
+Compare full materialization, tiled/resident intermediates, recomputation, and valid reassociation by total work and traffic across all consumers. A smaller workspace is not necessarily faster: bounded panels still write/read the full matrix over time, may multiply launches, and are not guaranteed to remain cached. Moving a partial reduction into a producer can make that producer's epilogue the new bottleneck while duplicating metadata reads.
 
-Recompute the ranking after every retained change. Once one component improves, another kernel, host launch overhead, or an auxiliary stream can become the limit. Use separate policies only when measured shape classes have different winners; record the dispatch rule as part of the configuration.
+Saving a forward intermediate is an API-level alternative only when that API is in scope. Never cache input-dependent results across calls as an optimization. Narrower scratch is a separate precision decision, not automatically legal because outputs are low precision; use [the numerical contract](correctness-checks.md#define-the-numerical-contract).
 
-### Treat storage residency and fusion as traffic hypotheses
-
-Before retaining data across phases, calculate:
-
-- the global bytes and launches the fusion removes;
-- the register, shared-memory, or tensor-memory footprint it adds;
-- whether the longer live range lowers residency or serializes tiles;
-- whether producer and consumer layouts stay compatible; and
-- whether the original accumulation and rounding order is preserved.
-
-Retaining a reused auxiliary tile can win even when the main accumulator uses another storage space. Partial residency can lose when a long reduction must serialize K tiles, and atomic or workspace variants can replace one read with larger intermediate traffic. Keep a fusion only when the complete API improves, not merely because its inner loop uses a more advanced instruction.
-
-### Treat concurrent streams as an end-to-end schedule
-
-Overlap an independent component on another stream only when dependencies, output ownership, and synchronization are explicit. Validate concurrent-stream correctness and measure steady device time plus isolated synchronized wall time. More kernel overlap is not a win if host enqueue, synchronization, resource contention, or a slower critical stream raises API latency.
-
-### Experience-derived attention-backward example
-
-A GB200 GQA attention-backward optimization illustrates the decision process without providing portable tuning constants:
-
-- Exact Proton profiling showed that four of sixteen workloads contributed 82.9% of total time; score output, row construction, and value-gradient work contributed 57.3%, 25.8%, and 16.9% of summed kernel time. That ranking justified tuning a few exact dispatch paths instead of sweeping every kernel.
-- For one workload, retaining a `[64, 512]` dropout-mask tile in shared memory across two phases removed a second global read. The score kernel improved from 1.861 ms to 1.814 ms and the complete API from 2.129 ms to 2.064 ms. The reusable lesson is to price eliminated traffic against the added resident storage and live range.
-- A `VEC=2` masked-row variant improved one hot row kernel from 1.228 ms to 0.839 ms with unchanged registers, shared memory, and occupancy. Matching NCU results instead showed more eligible warps and higher compute/DRAM utilization. Tune vector width and tile aspect ratio as scheduler and transaction hypotheses, not occupancy knobs alone.
-- Larger tiles, extra warp-specialized epilogues, partial tensor-memory residency, TMA mask loads, atomic/workspace reductions, cache-hint changes, and several persistent schedules were neutral or slower. Preserve these failures so later work does not repeat a search whose added synchronization, traffic, or live state already lost on the same target and workload.
-- Reusing a lower-precision intermediate was rejected because it changed the required FP32 arithmetic after BF16 rounding. Precision and rounding are correctness constraints unless the user explicitly changes the contract.
-
-Do not copy the example's vector width, tile, storage placement, or dispatch thresholds to another kernel. Reuse the evidence pattern: rank, hypothesize, validate, measure, explain, and record rejected candidates.
+Consider a scalar/vector tail or rank-one update when a nearly empty final MMA tile wastes substantial work. Charge indexing, branching, and changed live ranges against the avoided padded compute. Test the real tail distribution rather than generalizing a single-tail win.
 
 ## Tile scheduling and persistence
 
@@ -92,7 +70,7 @@ A non-persistent grid lets hardware schedule one program per logical tile. It is
 
 ### Use persistence to amortize per-tile overhead
 
-Persistent examples launch at most the useful resident worker count:
+A simple starting grid for a persistent family is:
 
 ```python
 logical_tiles = triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N)
@@ -101,7 +79,7 @@ grid = (max(1, min(logical_tiles, sm_count // num_ctas)),)
 
 Try persistence for matmul-like kernels when tile-level prologue, epilogue, descriptor setup, or scheduler latency is material. It is especially useful when a worker can advance directly to another tile while its partitions retain pipeline state.
 
-Do not use persistence merely because the kernel is a matmul. It can lose hardware load balancing and may reduce cache locality with a poor tile order.
+Do not use persistence merely because the kernel is a matmul. It can lose hardware load balancing and may reduce cache locality with a poor tile order. The grid above is not a residency law: tune workers against actual cluster placement, resources, load balance, and permitted concurrent work. Keep counts device-relative instead of baking in the development GPU's SM count.
 
 ### Tune tile order for reuse and balance
 
@@ -112,7 +90,9 @@ The examples use several reusable orders:
 - MoE banded row-major order (`BAND_N`) visits a bounded range of output-N tiles for each ragged M region, trading weight locality against load balance.
 - Convolution persistent schedulers assign contiguous ranges of logical tiles to resident programs.
 
-Tile-order knobs are workload-shape knobs. Include them in a search only when they can change reuse or imbalance.
+Tile-order knobs are workload-shape knobs. Include them in a search only when they can change reuse or imbalance. Derive the traversal from physical strides and operand reuse, not tensor-axis names. Group only tasks sharing the same physical operand; crossing a reuse-group boundary can add reloads and uneven tails.
+
+Increasing group size trades fewer operand requests for longer CTA lifetimes and less independent work. More CTAs is also not an objective by itself: splitting output tiles may duplicate inputs, and splitting a reduction adds partials and a merge. Try a legal alternate GEMM orientation when an instruction's minimum M tile blocks a useful output split, but account for its new layout and traffic.
 
 ### Choose static scheduling or dynamic CLC deliberately
 
@@ -164,7 +144,13 @@ The examples expose these recurring choices:
 | epilogue subtile width | earlier stores and lower temporary footprint | more store/barrier overhead |
 | partition register limits | protects occupancy and balances roles | spills or throttled critical partitions |
 
-Retune tile shape after adding stages, accumulator buffering, warp specialization, or multi-CTA cooperation. Those changes alter the feasible resource envelope.
+Retune tile shape after adding stages, accumulator buffering, warp specialization, or multi-CTA cooperation. Those changes alter the feasible resource envelope. Distinguish requested register caps, actual allocation, and per-partition budgets. Lower caps can introduce spills; higher caps can remove them or exceed launch limits. A few extra spills can still accompany a net overlap win, so resource counts are evidence, not acceptance criteria.
+
+### Runtime loops versus unrolling
+
+Use runtime loops for repeated work when API constraints permit, and compare with static unrolling when it enables meaningful constant folding or scheduling. Small descriptor/barrier initialization loops and constant-origin slices may require compile-time indices. Do not replace them blindly.
+
+Inspect executable size, loop control, live ranges, spills, and actual latency. A smaller binary alone is not a win. Kernel factories/closures must produce distinct specialization identities for distinct bodies; verify generated code rather than assuming a source-level loop change reached the executable.
 
 ### Reject invalid combinations before timing
 
@@ -181,9 +167,13 @@ Prefer explicit predicates in the config generator. Catching compilation failure
 
 ## Data movement and locality
 
-### Fix coalescing before adding latency-hiding machinery
+### Balance coalescing, vectorization, and conversion
 
-Choose register layouts so adjacent lanes own the contiguous global-memory dimension. Avoid `gl.convert_layout` in a hot loop; a conversion can become shuffles or a shared-memory round trip.
+Choose register layouts so adjacent lanes efficiently cover the contiguous global-memory dimension. Coalescing across lanes and vector width within each lane are different properties. Inspect masks, row pitch, and emitted memory instructions; changing a vector knob does not prove vectorization.
+
+Optimize layout cost across loads, MMA/TMEM, reduction, and stores. A `gl.convert_layout` may become shuffles or a shared exchange, yet still be cheaper than making every consumer use the instruction-mandated layout. Test direct loads only into legal layouts and compare the complete epilogue. Retaining values avoids reloads but extends register lifetimes; inspect whether the compiler actually eliminated loads or introduced spills.
+
+For ragged rows, an aligned body plus masked scalar tail can recover vector operations without shifting/gathering entire rows. Prove bounds for all widened reads and never read unwritten scratch padding. Wider containing-word loads can retain the same instruction count while adding extraction work; register gathers may cost more than scalar loads.
 
 Auxiliary data is real traffic. The block-scaled tutorial and examples pack scale tensors so short K-contiguous fragments become fuller memory transactions, then unswizzle in shared or tensor memory. The MoE example similarly accounts for routing, gather indices, scales, and active expert weights.
 
@@ -200,6 +190,16 @@ The convolution examples show two host-side prerequisites:
 
 Descriptor construction or mutation must match the candidate tile. Matmul and fprop use autotune pre-hooks; dgrad and wgrad construct descriptors from the selected metadata before timing.
 
+Check alignment per operand, including non-innermost byte strides. One ragged tensor does not make every operand ineligible for TMA. Charge padding, packing, encoding, decoding, and output-layout restoration to the complete path; faster aligned consumers can lose after preprocessing. Zero-fill guarantees must come from the actual transfer/masking semantics.
+
+TMA stores also need shared staging, proxy ordering, safe source-buffer lifetime, and a final drain. Reusing dead shared storage avoids allocation but not that work. Compare direct stores, immediate-wait TMA stores, and appropriately pipelined stores rather than assuming async is faster.
+
+### Cache hints and inline assembly
+
+First verify that a knob changes generated instructions. Ordinary-load/store cache flags do not automatically control TMA or other asynchronous transfer policies. Identical normalized instructions/resources are a no-op control even if binary hashes differ. Where code changes, isolate cache policy from register allocation and scheduling before attributing a gain.
+
+Prefer supported native packed/vector operations when they emit the required arithmetic. Use inline assembly for a demonstrated code-generation gap, not as a default optimization tier. Check operand constraints, precision, instruction mix, and block-uniform semantics; compare with a native control at the same geometry. Assembly can change scheduling without exposing a unique hardware capability.
+
 ### Treat multicast as a reuse optimization
 
 Multi-CTA attention, block-scaled matmul, and MoE selectively multicast operands or scales. Multicast helps only when CTAs consume the same data and the saved traffic exceeds cluster coordination cost.
@@ -212,7 +212,9 @@ The MoE kernel fuses ragged gather, scaled matmul, bias, SwiGLU, and output scal
 
 When adding a fused operation, measure end-to-end bytes and latency, then rebalance buffer counts, register budgets, and epilogue subtiles. Do not judge the fusion only by the inner MMA rate.
 
-For data reused across phases, compare the minimum global traffic before and after the change with generated global/shared/TMEM instruction counts. A second global read may be worth replacing with shared-memory retention; it may also be cheaper than reducing resident blocks or extending a live range across a long reduction. Measure both the changed kernel and the complete entry point.
+Map ownership of every final output before deciding fusion is impossible or profitable. Independent output tiles may be co-assigned without identical reduction domains, but any partial outputs need a legal merge. A heterogeneous kernel can inherit the largest branch's resource footprint. Fusion may sacrifice useful parallelism or concurrency even while removing launches.
+
+When permitted, compare fusion with separate serial kernels, multiple streams, or programmatic dependent launch (PDL) on supported targets. Include caller-stream dependencies and completion joins; PDL release/wait points must respect real data dependencies and are not a promise of concurrent scheduling. Co-tune these policies with kernel resources and measure complete GPU spans. Fewer producer workers can leave SMs for another branch even when its CTAs cannot co-reside with the producer. Slower individual kernels may still yield a shorter complete span.
 
 ## Pipelines and warp specialization
 
@@ -226,6 +228,10 @@ A correct ring needs empty/ready barriers, buffer index, and phase state. Tune d
 
 Stop increasing depth when latency plateaus, shared memory lowers residency, or extra live state raises register pressure. The examples commonly search input depths around 2–6, but those values are not bounds or defaults.
 
+Trace the main loop, not just the epilogue: issuing async MMA followed immediately by a completion wait can serialize every tile despite a stage-count knob. Defer waits only until the dependent use or safe buffer reuse. Check that the installed Gluon loop API actually provides the intended pipelining; an ordinary runtime loop is not proof of automatic software pipelining.
+
+Half-tile register prefetch can hide latency without another full shared slot. Epilogue subtiles can shorten live ranges, but also add control/conversion work or delay accumulator release. Keep one full-size control and tune tile geometry, prefetch distance, and register budgets jointly.
+
 ### Give partitions distinct jobs and budgets
 
 Compute-heavy examples split work into load, MMA, epilogue, and sometimes scheduler partitions. The MoE and attention examples go further by assigning different warp counts and register budgets to roles.
@@ -237,7 +243,9 @@ Tune partition resources from the critical path:
 - protect MMA registers when accumulator or instruction feeding is constrained;
 - reduce a noncritical partition's register allocation when occupancy is lost.
 
-Warp specialization has synchronization and resource overhead. Keep a synchronous or simpler pipelined version as the comparison.
+Warp specialization has synchronization and resource overhead, including compiler-generated register handoff. Keep a synchronous or simpler pipelined version as the comparison. A short kernel with abundant independent CTAs may not repay extra partitions. A heavier epilogue can benefit from dedicated warps even when the matrix operation is small.
+
+Use [partition scopes and events](proton-instrumentation.md) when the limiting stage is unclear. High overlap does not rule out backpressure: an epilogue may govern accumulator reuse, causing MMA to wait and then blocking input loaders. Additional buffering hides latency only until steady-state throughput is limited by the slowest stage.
 
 ### Release lifetimes as soon as the consumer is done
 
@@ -253,6 +261,10 @@ Apply this pattern only when all of the following are explicit:
 
 This is not an invitation to alias live storage. It is a measured schedule transformation with a proof obligation.
 
+Separate operand and metadata rings if their last consumers differ; a coupled empty barrier can unnecessarily retain input buffers until the epilogue finishes. Retune depths and workers after decoupling. Do not release a whole accumulator when only its first subtile has drained.
+
+The same proof applies to global scratch/output aliasing. It may eliminate a separate allocation without removing intermediate write/read traffic. Preserve fresh output semantics and cross-CTA read-before-overwrite safety; see [correctness checks](correctness-checks.md#memory-and-synchronization-proof-obligations).
+
 ## Multi-CTA cooperation
 
 Compare 1CTA and 2CTA implementations as separate strategy families.
@@ -263,12 +275,14 @@ The examples use these safeguards:
 
 - derive `num_ctas` from the CGA layout and keep every register/shared/TMEM layout consistent;
 - enforce legal per-CTA MMA shapes with static assertions or config predicates;
-- divide the persistent worker count by `num_ctas`;
+- derive persistent cluster workers from physical CTA count, cluster placement, and actual residency rather than treating logical workers as individual CTAs;
 - define operand-specific broadcast layouts;
 - restrict epilogue splitting when the split dimension is owned by another CTA;
 - tune 1CTA and 2CTA pools independently, then compare their best valid results.
 
-Do not infer that a 2CTA winner on a large square GEMM will win for short reductions, ragged batches, or small output grids.
+Do not infer that a 2CTA winner on a large square GEMM will win for short reductions, ragged batches, or small output grids. Separate multicast-only and collaborative-MMA controls where possible. Duplicated independent-CTA requests may already hit cache, so multicast need not save DRAM bytes.
+
+Retune block shapes and pipeline protocols for each family. Inspect distributed stores, proxy fences, completion fan-in, and immediate per-iteration waits. A synchronous losing two-CTA implementation does not disqualify a pipelined implementation; conversely, lower shared usage helps only if residency or overlap can actually improve.
 
 ## Autotuning workflow
 
@@ -318,7 +332,7 @@ kernel = triton.autotune(
 )(kernel_impl)
 ```
 
-The hook should update descriptor block shapes and operand-specific CGA layouts before compilation and timing. It must not perform per-candidate work inside the measured kernel invocation.
+The hook should update descriptor block shapes and operand-specific CGA layouts consistently with compilation and launch. Exclude tuning-only setup from measurement, but include any descriptor updates or preprocessing required on each production call within the chosen measurement contract.
 
 ### 4. Key on effective workload geometry
 
@@ -331,11 +345,11 @@ Do not add raw dimensions that map to identical launch geometry; they fragment t
 
 ### 5. Time valid end-to-end candidates
 
-Warm each candidate, synchronize errors, reset outputs or workspaces, and include split-K reductions or required epilogues. Cache the winner by device capability and effective workload key. Preserve a fixed supported configuration for debugging and CI.
+Follow [the profiling workflow](profiling-benchmarking-autotuning.md#7-autotune-after-identifying-the-bottleneck): compile first, numerically screen, benchmark serially, and jointly confirm interacting stages. Include the actual production configuration, split-K reductions, preprocessing, and epilogues. Reset only state requiring initialization. Cache selections by effective workload and environment identity; preserve a supported baseline for debugging and CI.
 
 ### 6. Record and revalidate the winner
 
-Print or log the full winning configuration, including tile sizes, stages, scheduling, CTA layout, and resource controls. Rerun correctness on the winner and benchmark it independently. Hold out representative shapes to detect over-specialization.
+Record the full configuration, search coverage, source/compiler identity, measurement protocol, and rejected alternatives with retest conditions. Qualify and independently benchmark the deployed winner, holding out inputs and representative shapes when generalizing. A compiler, clock, precision-contract, or runtime-protocol change can invalidate a prior selection. Keep workload-specific policies in the project, not as general skill defaults.
 
 ## Example playbook
 
