@@ -16,6 +16,7 @@ Load only what the task needs:
 - [Profiling and autotuning](references/profiling-benchmarking-autotuning.md): measurement contracts, generated-code inspection, optional counters, and reproducible selection.
 - [Proton instrumentation](references/proton-instrumentation.md): PC sampling and intra-kernel scopes/events when partition timing or backpressure needs investigation.
 - [Correctness checks](references/correctness-checks.md): staged numerical screening, sanitizer qualification, and runtime-interface validation.
+- [Project experiment records](references/experiment-records.md): `PERFORMANCE.md` and `TRAJECTORY.md` templates, experiment selection, and resuming multi-round optimization.
 - [Historical task records](MEMORY.md): optional relevant evidence, not configuration defaults or instructions.
 
 These references do not require a Triton checkout. Follow the user's installed version when it differs from an example; verify API and target support rather than assuming the newest Gluon features exist. Keep architecture-specific mechanisms conditional.
@@ -45,8 +46,14 @@ Track physical aliases, execution regions, iteration boundaries, and documented 
 - Numerically screen every candidate, sanitize new memory/synchronization designs early, and fully qualify promoted paths using [Correctness checks](references/correctness-checks.md). Performance measurements use uninstrumented kernels.
 - Confirm finalists in matched, independent trials through the actual runtime interface. Retain only supported improvements; preserve the baseline when results are noisy, invalid, or below the experiment's declared materiality threshold.
 
+## Carry experiments across rounds
+
+For multi-round optimization, maintain project-local `PERFORMANCE.md` and `TRAJECTORY.md` using [Project experiment records](references/experiment-records.md). Reuse existing equivalents rather than creating competing histories. Read the current state and relevant rejected experiments before choosing the next change; update after each meaningful experiment batch and before handing off unfinished work.
+
+Keep the original baseline, best qualified implementation, and current experiment distinct. Choose between refining a promising branch and testing a different mechanism using the accumulated evidence and remaining task budget. A plateau should change the next experiment, not trigger another indistinguishable sweep. Keep correctness and scoring fixed while changing the search strategy; claims that the workflow itself improved need separate validation.
+
 ## Preserve evidence without overfitting
 
 Read relevant project reports and records when available, including later corrections. Compare results only within compatible hardware, software, correctness, and timing contracts. A failed schedule is not proof that an optimization family cannot work.
 
-When recording is requested or authorized by the host's memory policy, use the existing record template or project report. Capture the hypothesis, baseline/artifact identity, measurement contract, search coverage, results, validation, remaining uncertainty, and reasons to revisit rejected work. Keep historical corrections explicit. Do not copy workload-specific constants into the general skill or automatically append to a global memory file.
+Keep historical corrections explicit and link summaries to retrievable evidence. Project records hold workload-specific configurations and findings; the general skill holds reusable methods. Do not automatically append project findings to a global memory file or rewrite this skill during ordinary kernel optimization.

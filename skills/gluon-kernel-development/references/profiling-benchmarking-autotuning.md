@@ -12,6 +12,7 @@ Proton is the default GPU timing authority, not a substitute for defining the me
 - [Proton](#2-start-with-proton) and [generated code](#3-inspect-generated-code-before-ncu): initial evidence.
 - [Optional NCU diagnosis](#4-use-ncu-as-a-targeted-escalation): parallelism, stalls, instruction mix, and physical traffic.
 - [Comparisons](#5-compare-baseline-and-candidate-correctly), [reproducibility](#6-benchmark-reproducibly), and [autotuning](#7-autotune-after-identifying-the-bottleneck): promotion evidence.
+- [Project experiment records](experiment-records.md): measured results, hypothesis lineage, and evidence-driven allocation of later experiments.
 - [Proton instrumentation](proton-instrumentation.md): partition scopes, handoff events, and PC attribution.
 
 ## 1. Establish the measurement contract
@@ -294,7 +295,7 @@ Then examine DRAM/L2 throughput and bytes, cache hit rate, requested versus actu
 
 ## 5. Compare baseline and candidate correctly
 
-Use Proton profiles for the definitive latency and throughput comparison. If collecting NCU evidence, use matching sections and the same isolated launch to compare explanations.
+Use the agreed timing authority for the definitive comparison: Proton by default, or the evaluator's required method and boundary when specified. Keep Proton attribution alongside evaluator timings when they measure different quantities; do not substitute kernel-duration sums for a complete-call elapsed span. If collecting NCU evidence, use matching sections and the same isolated launch to compare explanations.
 
 Record only the layers actually collected; omit unavailable counters rather than requiring another profiling pass:
 
@@ -340,6 +341,8 @@ Reject candidates that violate divisibility, alignment, layout ownership, instru
 Use keys that distinguish workload classes with different winners: effective dimensions, dtype/packing, stride or transposition class, causal mode, routing/sparsity class, and architecture when necessary. Avoid keys that do not change launch geometry or the likely bottleneck.
 
 Persist candidate outcomes with source/configuration, compiler/assembler, target, and protocol identity—not numeric candidate positions. Do not skip a candidate because an older compiler failed a similarly numbered entry. Include actual production and all claimed implementation families; label a bounded or staged search honestly.
+
+For automated or long sweeps, return structured outcomes that distinguish compile failure, runtime failure, incorrect output, timeout, invalid measurement, and valid latency. A failed or unavailable measurement has no speedup. Use bounded subprocess isolation when candidates can hang or poison a device context; after a device error, verify the runner is healthy before accepting further timings. Keep evaluator/oracle changes separate from candidate edits, and rerun controls if the evaluation contract changes.
 
 Tune isolated kernels to shortlist, then combine promising producer/consumer choices and permitted stream policies under the full boundary. Resource and cache interactions mean isolated winners need not compose. Revisit selection after compiler, clocks, precision, runtime, or measurement-policy changes.
 
